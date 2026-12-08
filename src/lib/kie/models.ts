@@ -24,11 +24,25 @@ export type StoryboardModelDef = {
   description?: string;
 };
 
-/** GPT Image 2 — preços oficiais Kie (créditos / imagem) */
+/**
+ * Imagem — GPT Image 1.5 na PiAPI (créditos = USD / 0,005, pior caso retrato):
+ * 1K = qualidade medium ≈ US$0,051 · 2K/4K = high ≈ US$0,20.
+ */
 export const GPT_IMAGE_2_CREDITS: Record<string, number> = {
-  "1K": 6,
-  "2K": 10,
-  "4K": 16,
+  "1K": 11,
+  "2K": 40,
+  "4K": 40,
+};
+
+/**
+ * Vídeo — todos os modelos rodam no Seedance 2 Fast da PiAPI (com áudio).
+ * 480p US$0,048/s · 720p US$0,096/s; 1080p cai para 720p.
+ * Inclui ~10% de folga para o reenvio no Less Restriction.
+ */
+export const SEEDANCE_2_FAST_CREDITS_PER_SEC: Record<string, number> = {
+  "480p": 10.6,
+  "720p": 21.2,
+  "1080p": 21.2,
 };
 
 /**
@@ -95,40 +109,40 @@ export const STORYBOARD_MODELS: StoryboardModelDef[] = [
     key: "grok_15",
     label: "Grok Imagine Video 1.5",
     kind: "video",
-    credits: 36,
+    credits: 170,
     kieModel: "grok-imagine-video-1-5-preview",
     requiresReference: true,
     hasNativeAudio: true,
     defaultResolution: "720p",
     defaultDuration: 8,
     description:
-      "Áudio nativo + diálogo sync · I2V · 720p ≈ 4,5 cr/s (8s ≈ 36 cr)",
+      "PiAPI: Seedance 2 Fast a partir do quadro aprovado · áudio · 720p ≈ 21 cr/s (8s ≈ 170 cr)",
   },
   {
     key: "seedance_15",
     label: "Seedance 1.5 Pro",
     kind: "video",
-    credits: 32,
+    credits: 170,
     kieModel: "bytedance/seedance-1.5-pro",
     requiresReference: true,
     hasNativeAudio: true,
     defaultResolution: "720p",
     defaultDuration: 8,
     description:
-      "Áudio nativo + voz + lip-sync · I2V · 720p c/ áudio ≈ 4 cr/s (8s ≈ 32 cr)",
+      "PiAPI: Seedance 2 Fast com quadro inicial e final · áudio · 720p ≈ 21 cr/s (8s ≈ 170 cr)",
   },
   {
     key: "seedance_2",
     label: "Seedance 2.0",
     kind: "video",
-    credits: 91,
+    credits: 170,
     kieModel: "bytedance/seedance-2",
     requiresReference: true,
     hasNativeAudio: true,
     defaultResolution: "720p",
     defaultDuration: 8,
     description:
-      "Áudio nativo + boa consistência · ~US$0,057/s ≈ 11,4 cr/s (8s ≈ 91 cr)",
+      "PiAPI: Seedance 2 Fast mantendo o primeiro quadro · áudio · 720p ≈ 21 cr/s (8s ≈ 170 cr)",
   },
 ];
 
@@ -184,13 +198,9 @@ export function estimateKieCredits(
 function videoCreditsPerSec(modelKey: string, resolution: string): number {
   const key = resolveModelKey(modelKey);
   const table =
-    key === "grok_15"
-      ? GROK_15_CREDITS_PER_SEC
-      : key === "seedance_15"
-        ? SEEDANCE_15_AUDIO_CREDITS_PER_SEC
-        : key === "seedance_2"
-          ? SEEDANCE_2_AUDIO_CREDITS_PER_SEC
-          : null;
+    key === "grok_15" || key === "seedance_15" || key === "seedance_2"
+      ? SEEDANCE_2_FAST_CREDITS_PER_SEC
+      : null;
   if (!table) return 0;
   return table[resolution] ?? table["720p"] ?? 0;
 }

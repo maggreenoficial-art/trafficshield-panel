@@ -38,6 +38,8 @@ export type PiapiTaskData = {
   output?: Record<string, unknown> | null;
   error?: { code?: number; message?: string; raw_message?: string } | null;
   meta?: { usage?: { consume?: number } } | null;
+  input?: Record<string, unknown>;
+  config?: PiapiTaskBody["config"];
 };
 
 export function getPiapiKey(): string {
@@ -327,10 +329,10 @@ export function kieToPiapiTask(
         duration: input.duration,
       });
 
-    // Seedance 2.0 → seedance-2 na PiAPI, mantendo o primeiro quadro.
+    // Seedance 2.0 → Seedance 2 Fast (melhor custo), mantendo o primeiro quadro.
     case "bytedance/seedance-2":
       return seedanceTask({
-        taskType: "seedance-2",
+        taskType: videoFast,
         prompt: str(input.prompt),
         frames: urls(input.first_frame_url || urls(input.reference_image_urls)[0]),
         aspectRatio: str(input.aspect_ratio),
@@ -346,6 +348,22 @@ export function kieToPiapiTask(
 /* ------------------------------------------------------------------ */
 /* Tarefas                                                             */
 /* ------------------------------------------------------------------ */
+
+const LESS_RESTRICTION = "-less-restriction";
+
+/** Seedance com filtro de conteúdo padrão que tem versão Less Restriction. */
+export function lessRestrictionTaskType(model: string | undefined, taskType: string | undefined) {
+  if (model !== "seedance" || !taskType || taskType.endsWith(LESS_RESTRICTION)) return null;
+  if (!/^seedance-2(-fast|-mini)?$/.test(taskType)) return null;
+  return `${taskType}${LESS_RESTRICTION}`;
+}
+
+/** Mensagem típica de recusa por filtro de conteúdo/moderação. */
+export function looksLikeContentBlock(message: string) {
+  return /sensitive|moderat|policy|nsfw|inappropriate|violat|safety|restrict|prohibit|not allowed|real (person|human)|celebrit|face|portrait|risk|审核|敏感|违规/i.test(
+    message
+  );
+}
 
 /** Endpoint do webhook PiAPI: reaproveita a URL do callback Kie (token na query). */
 function webhookConfig(callBackUrl?: string) {
@@ -366,12 +384,40 @@ export async function createPiapiTask(opts: {
   const webhook = webhookConfig(opts.callBackUrl);
   body.config = { service_mode: "public", ...(webhook ? { webhook_config: webhook } : {}) };
 
-  const data = await piapiFetch<PiapiTaskData>("/api/v1/task", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
+  return { taskId: await submitUnifiedTask(body) };
+}
+
+async function submitUnifiedTask(body: PiapiTaskBody): Promise<string> {
+  let data: PiapiTaskData;
+  try {
+    data = await piapiFetch<PiapiTaskData>("/api/v1/task", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    const fallback = lessRestrictionTaskType(body.model, body.task_type);
+    const message = err instanceof Error ? err.message : "";
+    if (!fallback || !looksLikeContentBlock(message)) throw err;
+    data = await piapiFetch<PiapiTaskData>("/api/v1/task", {
+      method: "POST",
+      body: JSON.stringify({ ...body, task_type: fallback }),
+    });
+  }
   if (!data?.task_id) throw new Error("PiAPI não devolveu task_id.");
-  return { taskId: `${PIAPI_TASK_PREFIX}${data.task_id}` };
+  return `${PIAPI_TASK_PREFIX}${data.task_id}`;
+}
+
+/**
+ * Se a tarefa Seedance falhou por filtro de conteúdo, reenvia o mesmo input
+ * na versão Less Restriction e devolve o novo taskId (uma vez só).
+ */
+async function retryLessRestriction(data: PiapiTaskData, failMsg: string): Promise<string | null> {
+  const fallback = lessRestrictionTaskType(data.model, data.task_type);
+  if (!fallback || !data.input || !looksLikeContentBlock(failMsg)) return null;
+  const config = data.config?.webhook_config?.endpoint
+    ? { service_mode: "public" as const, webhook_config: data.config.webhook_config }
+    : { service_mode: "public" as const };
+  return submitUnifiedTask({ model: "seedance", task_type: fallback, input: data.input, config });
 }
 
 export type PiapiTaskState = "waiting" | "queuing" | "generating" | "success" | "fail";
@@ -420,7 +466,16 @@ export async function getPiapiTaskInfo(taskId: string) {
     state = "fail";
     failMsg = failMsg || "PiAPI concluiu a tarefa sem URL de resultado.";
   }
+  let replacementTaskId: string | undefined;
+  if (state === "fail") {
+    const retried = await retryLessRestriction(data, failMsg).catch(() => null);
+    if (retried) {
+      replacementTaskId = retried;
+      state = "queuing";
+    }
+  }
   return {
+    replacementTaskId,
     taskId,
     model: [data.model, data.task_type].filter(Boolean).join("/"),
     state,

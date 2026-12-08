@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { kieToGptImage, kieToPiapiTask, piapiResultUrls, piapiState } from "./client";
+import {
+  kieToGptImage,
+  kieToPiapiTask,
+  lessRestrictionTaskType,
+  looksLikeContentBlock,
+  piapiResultUrls,
+  piapiState,
+} from "./client";
 
 test("imagem usa GPT Image 1.5 por padrão, com tamanho pela proporção", () => {
   const edit = kieToGptImage("gpt-image-2-image-to-image", {
@@ -55,7 +62,7 @@ test("grok vira seedance-2-fast usando só o quadro aprovado", () => {
   assert.equal(body.input.duration, 15);
 });
 
-test("seedance 2 mantém o first frame e aceita 1080p", () => {
+test("seedance 2 vai para o Fast e mantém o first frame", () => {
   const body = kieToPiapiTask("bytedance/seedance-2", {
     prompt: "p",
     first_frame_url: "https://a/f.png",
@@ -64,9 +71,9 @@ test("seedance 2 mantém o first frame e aceita 1080p", () => {
     resolution: "1080p",
     duration: 8,
   });
-  assert.equal(body.task_type, "seedance-2");
+  assert.equal(body.task_type, "seedance-2-fast");
   assert.deepEqual(body.input.image_urls, ["https://a/f.png"]);
-  assert.equal(body.input.resolution, "1080p");
+  assert.equal(body.input.resolution, "720p");
 });
 
 test("status e URLs de saída", () => {
@@ -76,4 +83,14 @@ test("status e URLs de saída", () => {
   assert.equal(piapiState(""), "waiting");
   assert.deepEqual(piapiResultUrls({ video: "https://v/1.mp4" }), ["https://v/1.mp4"]);
   assert.deepEqual(piapiResultUrls({ image_url: "https://i/1.png", image_urls: ["https://i/1.png"] }), ["https://i/1.png"]);
+});
+
+test("Less Restriction só como reserva do Seedance padrão", () => {
+  assert.equal(lessRestrictionTaskType("seedance", "seedance-2-fast"), "seedance-2-fast-less-restriction");
+  assert.equal(lessRestrictionTaskType("seedance", "seedance-2-mini"), "seedance-2-mini-less-restriction");
+  assert.equal(lessRestrictionTaskType("seedance", "seedance-2-fast-less-restriction"), null);
+  assert.equal(lessRestrictionTaskType("gemini", "nano-banana-2"), null);
+  assert.equal(looksLikeContentBlock("The input image contains a real person and was rejected"), true);
+  assert.equal(looksLikeContentBlock("sensitive content detected"), true);
+  assert.equal(looksLikeContentBlock("insufficient balance"), false);
 });

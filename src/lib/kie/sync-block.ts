@@ -29,6 +29,14 @@ export async function syncBlockFromKie(
 
   const info = await getKieTaskInfo(block.kieTaskId);
 
+  if (info.replacementTaskId) {
+    return updateBlock(block.tenantId, block.id, {
+      status: "generating",
+      kieTaskId: info.replacementTaskId,
+      errorMessage: null,
+    });
+  }
+
   if (info.state === "success") {
     let url = info.resultUrls[0] ?? null;
     if (url && isArtLayerPrompt(block.prompt)) {

@@ -40,6 +40,8 @@ export type KieTaskInfo = {
   failMsg: string;
   creditsConsumed?: number;
   progress?: number;
+  /** PiAPI: tarefa reenviada (ex.: Seedance Less Restriction) que substitui esta. */
+  replacementTaskId?: string;
 };
 
 export function getApiKey(): string {
