@@ -1,6 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { kieToPiapiTask, piapiResultUrls, piapiState } from "./client";
+import { kieToGptImage, kieToPiapiTask, piapiResultUrls, piapiState } from "./client";
+
+test("imagem usa GPT Image 1.5 por padrão, com tamanho pela proporção", () => {
+  const edit = kieToGptImage("gpt-image-2-image-to-image", {
+    prompt: "p",
+    input_urls: ["https://a/1.png", "https://a/2.png"],
+    aspect_ratio: "9:16",
+    resolution: "2K",
+  });
+  assert.equal(edit.model, "gpt-image-1.5");
+  assert.equal(edit.size, "1024x1536");
+  assert.equal(edit.quality, "high");
+  assert.deepEqual(edit.refs, ["https://a/1.png", "https://a/2.png"]);
+
+  const logo = kieToGptImage("gpt-image-2-text-to-image", {
+    prompt: "p",
+    aspect_ratio: "auto",
+    resolution: "1K",
+    background: "transparent",
+  });
+  assert.equal(logo.size, "1024x1024");
+  assert.equal(logo.quality, "medium");
+  assert.equal(logo.transparent, true);
+  assert.deepEqual(logo.refs, []);
+});
 
 test("imagem com referência vira nano-banana com image_urls", () => {
   const body = kieToPiapiTask("gpt-image-2-image-to-image", {

@@ -9,7 +9,11 @@
  * em qual provedor consultar.
  */
 
+import { createAdminClient } from "@/lib/supabase/admin";
+import { getSupabaseUrl } from "@/lib/supabase/env";
+
 const PIAPI_BASE = "https://api.piapi.ai";
+const ASSETS_BUCKET = "storyboard-assets";
 
 export const PIAPI_TASK_PREFIX = "piapi:";
 
@@ -136,9 +140,123 @@ function imageTask(input: Record<string, unknown>, refs: string[]): PiapiTaskBod
 
   return {
     model: "gemini",
-    task_type: process.env.PIAPI_IMAGE_TASK_TYPE?.trim() || "nano-banana-2",
+    task_type: piapiImageModel(),
     input: out,
   };
+}
+
+/** Modelo de imagem: gpt-image-1.5 (padrão) ou um nano-banana-* da Gemini. */
+export function piapiImageModel(): string {
+  return (
+    process.env.PIAPI_IMAGE_MODEL?.trim() ||
+    process.env.PIAPI_IMAGE_TASK_TYPE?.trim() ||
+    "gpt-image-1.5"
+  );
+}
+
+function isGptImageModel(model: string) {
+  return model.startsWith("gpt-image");
+}
+
+const PORTRAIT = new Set(["9:16", "2:3", "3:4", "4:5"]);
+const LANDSCAPE = new Set(["16:9", "3:2", "4:3", "5:4", "21:9"]);
+
+export type GptImageRequest = {
+  model: string;
+  prompt: string;
+  size: string;
+  quality: string;
+  transparent: boolean;
+  refs: string[];
+};
+
+/** Traduz o input Kie (gpt-image-2) para o GPT Image da PiAPI. */
+export function kieToGptImage(
+  kieModel: string,
+  input: Record<string, unknown>
+): GptImageRequest {
+  const ratio = str(input.aspect_ratio);
+  const res = str(input.resolution);
+  return {
+    model: piapiImageModel(),
+    prompt: str(input.prompt),
+    size: PORTRAIT.has(ratio) ? "1024x1536" : LANDSCAPE.has(ratio) ? "1536x1024" : "1024x1024",
+    quality: res === "2K" || res === "4K" ? "high" : "medium",
+    transparent: input.background === "transparent",
+    refs: kieModel === "gpt-image-2-image-to-image" ? urls(input.input_urls).slice(0, 16) : [],
+  };
+}
+
+async function downloadRef(url: string, index: number): Promise<File> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Não foi possível baixar a referência ${index + 1} (HTTP ${res.status}).`);
+  const type = res.headers.get("content-type")?.split(";")[0] || "image/png";
+  const ext = type.includes("jpeg") || type.includes("jpg") ? "jpg" : type.includes("webp") ? "webp" : "png";
+  return new File([await res.arrayBuffer()], `ref-${index + 1}.${ext}`, { type });
+}
+
+async function submitGptImage(req: GptImageRequest, withBackground: boolean): Promise<string> {
+  const headers: Record<string, string> = { "X-API-KEY": getPiapiKey(), Accept: "application/json" };
+  let res: Response;
+  if (req.refs.length) {
+    const form = new FormData();
+    form.set("model", req.model);
+    form.set("prompt", req.prompt);
+    form.set("n", "1");
+    form.set("size", req.size);
+    form.set("quality", req.quality);
+    form.set("output_format", "png");
+    if (withBackground) form.set("background", "transparent");
+    const files = await Promise.all(req.refs.map(downloadRef));
+    const field = files.length > 1 ? "image[]" : "image";
+    for (const file of files) form.append(field, file);
+    res = await fetch(`${PIAPI_BASE}/api/v1/images/edits/async`, { method: "POST", headers, body: form });
+  } else {
+    res = await fetch(`${PIAPI_BASE}/api/v1/images/generations/async`, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: req.model,
+        prompt: req.prompt,
+        n: 1,
+        size: req.size,
+        quality: req.quality,
+        output_format: "png",
+        ...(withBackground ? { background: "transparent" } : {}),
+      }),
+    });
+  }
+
+  const text = await res.text();
+  let json: Record<string, unknown> = {};
+  try {
+    json = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`PiAPI GPT Image HTTP ${res.status}: ${text.slice(0, 200)}`);
+  }
+  const data = (json.data && typeof json.data === "object" ? json.data : json) as Record<string, unknown>;
+  const taskId = str(data.task_id);
+  if (!res.ok || !taskId) {
+    const err = json.error as { message?: string } | undefined;
+    throw new Error(`PiAPI GPT Image: ${err?.message || str(json.message) || text.slice(0, 200) || `HTTP ${res.status}`}`);
+  }
+  return taskId;
+}
+
+async function createGptImageTask(req: GptImageRequest): Promise<string> {
+  if (!req.transparent) return submitGptImage(req, false);
+  try {
+    return await submitGptImage(req, true);
+  } catch {
+    // Se a PiAPI recusar "background", pede fundo liso no prompt.
+    return submitGptImage(
+      {
+        ...req,
+        prompt: `${req.prompt}\n\nIsolated subject on a plain solid white background, no shadows, nothing else in the frame.`,
+      },
+      false
+    );
+  }
 }
 
 function seedanceTask(opts: {
@@ -240,6 +358,10 @@ export async function createPiapiTask(opts: {
   input: Record<string, unknown>;
   callBackUrl?: string;
 }): Promise<{ taskId: string }> {
+  if (opts.kieModel.startsWith("gpt-image-2") && isGptImageModel(piapiImageModel())) {
+    const taskId = await createGptImageTask(kieToGptImage(opts.kieModel, opts.input));
+    return { taskId: `${PIAPI_TASK_PREFIX}${taskId}` };
+  }
   const body = kieToPiapiTask(opts.kieModel, opts.input);
   const webhook = webhookConfig(opts.callBackUrl);
   body.config = { service_mode: "public", ...(webhook ? { webhook_config: webhook } : {}) };
@@ -289,8 +411,11 @@ export async function getPiapiTaskInfo(taskId: string) {
     : taskId;
   const data = await piapiFetch<PiapiTaskData>(`/api/v1/task/${encodeURIComponent(rawId)}`);
   let state = piapiState(data.status);
-  const resultUrls = piapiResultUrls(data.output);
-  let failMsg = data.error?.message || data.error?.raw_message || "";
+  let resultUrls = piapiResultUrls(data.output);
+  let failMsg = data.error?.message || data.error?.raw_message || openAiErrorMessage(data.output);
+  if (state === "success" && !resultUrls.length) {
+    resultUrls = await storeOpenAiImages(rawId, data.output);
+  }
   if (state === "success" && !resultUrls.length) {
     state = "fail";
     failMsg = failMsg || "PiAPI concluiu a tarefa sem URL de resultado.";
@@ -302,6 +427,42 @@ export async function getPiapiTaskInfo(taskId: string) {
     resultUrls,
     failMsg,
   };
+}
+
+type OpenAiImageOutput = {
+  data?: { url?: string; b64_json?: string }[];
+  error_body?: { error?: { message?: string } };
+};
+
+function openAiErrorMessage(output: Record<string, unknown> | null | undefined): string {
+  return (output as OpenAiImageOutput | null | undefined)?.error_body?.error?.message ?? "";
+}
+
+/**
+ * GPT Image devolve output.data[] no formato OpenAI (url ou b64_json).
+ * Base64 expira em 60 min na PiAPI, então é salvo no storage do painel.
+ */
+async function storeOpenAiImages(
+  rawId: string,
+  output: Record<string, unknown> | null | undefined
+): Promise<string[]> {
+  const items = (output as OpenAiImageOutput | null | undefined)?.data ?? [];
+  const out: string[] = [];
+  for (const [index, item] of items.entries()) {
+    if (item.url && /^https?:\/\//.test(item.url)) {
+      out.push(item.url);
+      continue;
+    }
+    if (!item.b64_json) continue;
+    const png = Buffer.from(item.b64_json.replace(/^data:[^,]+,/, ""), "base64");
+    const path = `piapi/${rawId}-${index}.png`;
+    const { error } = await createAdminClient()
+      .storage.from(ASSETS_BUCKET)
+      .upload(path, png, { contentType: "image/png", upsert: true });
+    if (error) throw new Error(`Falha ao salvar imagem da PiAPI: ${error.message}`);
+    out.push(`${getSupabaseUrl().replace(/\/$/, "")}/storage/v1/object/public/${ASSETS_BUCKET}/${path}`);
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ */
