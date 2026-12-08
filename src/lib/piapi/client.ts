@@ -1,0 +1,332 @@
+/**
+ * Cliente PiAPI (API unificada de tarefas) — alternativa à Kie AI no storyboard.
+ * Docs: https://piapi.ai/docs/overview · https://piapi.ai/docs/unified-api-schema
+ * Key: só no servidor via PIAPI_API_KEY.
+ *
+ * O storyboard continua montando o input no formato Kie (buildKieInput);
+ * aqui esse input é traduzido para o modelo PiAPI equivalente. Os taskIds
+ * PiAPI são gravados com o prefixo "piapi:" para o sync/callback saberem
+ * em qual provedor consultar.
+ */
+
+const PIAPI_BASE = "https://api.piapi.ai";
+
+export const PIAPI_TASK_PREFIX = "piapi:";
+
+/** 1 crédito Kie ≈ US$ 0,005 — o painel mostra tudo nessa unidade. */
+const USD_PER_KIE_CREDIT = 0.005;
+
+export type PiapiTaskBody = {
+  model: string;
+  task_type: string;
+  input: Record<string, unknown>;
+  config?: {
+    service_mode?: "public" | "private";
+    webhook_config?: { endpoint: string; secret: string };
+  };
+};
+
+export type PiapiTaskData = {
+  task_id: string;
+  model?: string;
+  task_type?: string;
+  status?: string;
+  output?: Record<string, unknown> | null;
+  error?: { code?: number; message?: string; raw_message?: string } | null;
+  meta?: { usage?: { consume?: number } } | null;
+};
+
+export function getPiapiKey(): string {
+  const key = process.env.PIAPI_API_KEY?.trim();
+  if (!key) throw new Error("PIAPI_API_KEY não configurada no servidor.");
+  return key;
+}
+
+export function isPiapiConfigured(): boolean {
+  return Boolean(process.env.PIAPI_API_KEY?.trim());
+}
+
+/**
+ * Provedor do storyboard. STORYBOARD_PROVIDER=kie|piapi força um dos dois;
+ * sem a variável, usa PiAPI quando PIAPI_API_KEY existir.
+ */
+export function storyboardProvider(): "kie" | "piapi" {
+  const forced = process.env.STORYBOARD_PROVIDER?.trim().toLowerCase();
+  if (forced === "kie" || forced === "piapi") return forced;
+  return isPiapiConfigured() ? "piapi" : "kie";
+}
+
+export function isPiapiTaskId(taskId: string): boolean {
+  return taskId.startsWith(PIAPI_TASK_PREFIX);
+}
+
+async function piapiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${PIAPI_BASE}${path}`, {
+    ...init,
+    headers: {
+      "X-API-Key": getPiapiKey(),
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  const text = await res.text();
+  let json: { code?: number; message?: string; data?: T } & Record<string, unknown> = {};
+  try {
+    json = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`PiAPI erro HTTP ${res.status}: ${text.slice(0, 200)}`);
+  }
+
+  const dataError = (json.data as { error?: { code?: number; message?: string } } | undefined)
+    ?.error;
+  if (!res.ok || (json.code != null && json.code !== 200)) {
+    const detail =
+      (dataError?.message && dataError.message.trim()) ||
+      json.message ||
+      `PiAPI erro HTTP ${res.status}`;
+    throw new Error(`PiAPI: ${detail}`);
+  }
+
+  return (json.data ?? (json as unknown)) as T;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tradução Kie → PiAPI                                                */
+/* ------------------------------------------------------------------ */
+
+const NANO_BANANA_RATIOS = new Set([
+  "1:1", "16:9", "9:16", "4:3", "3:4", "21:9", "3:2", "2:3", "5:4", "4:5",
+]);
+const SEEDANCE_RATIOS = new Set(["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]);
+
+function str(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+function urls(v: unknown): string[] {
+  if (Array.isArray(v)) return v.filter((u): u is string => typeof u === "string" && !!u);
+  if (typeof v === "string" && v) return [v];
+  return [];
+}
+
+function clampDuration(v: unknown, min: number, max: number, fallback: number) {
+  const n = typeof v === "number" && Number.isFinite(v) ? Math.round(v) : fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function imageTask(input: Record<string, unknown>, refs: string[]): PiapiTaskBody {
+  let prompt = str(input.prompt);
+  // Nano Banana não gera PNG com alfa: pede fundo liso para recorte.
+  if (input.background === "transparent") {
+    prompt += "\n\nIsolated subject on a plain solid white background, no shadows, nothing else in the frame.";
+  }
+  const out: Record<string, unknown> = {
+    prompt,
+    resolution: ["1K", "2K", "4K"].includes(str(input.resolution))
+      ? str(input.resolution)
+      : "1K",
+    output_format: "png",
+  };
+  const ratio = str(input.aspect_ratio);
+  if (NANO_BANANA_RATIOS.has(ratio)) out.aspect_ratio = ratio;
+  else if (!refs.length) out.aspect_ratio = "1:1";
+  if (refs.length) out.image_urls = refs.slice(0, 14);
+
+  return {
+    model: "gemini",
+    task_type: process.env.PIAPI_IMAGE_TASK_TYPE?.trim() || "nano-banana-2",
+    input: out,
+  };
+}
+
+function seedanceTask(opts: {
+  taskType: string;
+  prompt: string;
+  frames: string[];
+  aspectRatio: string;
+  resolution: string;
+  duration: unknown;
+}): PiapiTaskBody {
+  const { taskType, prompt, frames, aspectRatio, duration } = opts;
+  if (!frames.length) throw new Error("Seedance (PiAPI) precisa de ao menos 1 imagem de quadro inicial.");
+  const allowsFullHd = taskType === "seedance-2";
+  const resolution =
+    opts.resolution === "1080p" && allowsFullHd
+      ? "1080p"
+      : opts.resolution === "480p"
+        ? "480p"
+        : "720p";
+  return {
+    model: "seedance",
+    task_type: taskType,
+    input: {
+      prompt: prompt.slice(0, 4000),
+      mode: "first_last_frames",
+      image_urls: frames.slice(0, 2),
+      aspect_ratio:
+        aspectRatio === "auto" || SEEDANCE_RATIOS.has(aspectRatio) ? aspectRatio || "auto" : "auto",
+      resolution,
+      duration: clampDuration(duration, 4, 15, 8),
+      audio: true,
+    },
+  };
+}
+
+/** Converte o modelo + input da Kie no corpo da tarefa equivalente na PiAPI. */
+export function kieToPiapiTask(
+  kieModel: string,
+  input: Record<string, unknown>
+): PiapiTaskBody {
+  const videoFast = process.env.PIAPI_VIDEO_FAST_TASK_TYPE?.trim() || "seedance-2-fast";
+
+  switch (kieModel) {
+    case "gpt-image-2-text-to-image":
+      return imageTask(input, []);
+    case "gpt-image-2-image-to-image":
+      return imageTask(input, urls(input.input_urls));
+
+    // Grok não existe na PiAPI → Seedance 2 Fast a partir do quadro aprovado.
+    case "grok-imagine-video-1-5-preview":
+      return seedanceTask({
+        taskType: videoFast,
+        prompt: str(input.prompt),
+        frames: urls(input.image_urls).slice(0, 1),
+        aspectRatio: str(input.aspect_ratio),
+        resolution: str(input.resolution),
+        duration: input.duration,
+      });
+
+    // Seedance 1.5 Pro (quadro inicial + final opcional) → Seedance 2 Fast.
+    case "bytedance/seedance-1.5-pro":
+      return seedanceTask({
+        taskType: videoFast,
+        prompt: str(input.prompt),
+        frames: urls(input.input_urls).slice(0, 2),
+        aspectRatio: str(input.aspect_ratio),
+        resolution: str(input.resolution),
+        duration: input.duration,
+      });
+
+    // Seedance 2.0 → seedance-2 na PiAPI, mantendo o primeiro quadro.
+    case "bytedance/seedance-2":
+      return seedanceTask({
+        taskType: "seedance-2",
+        prompt: str(input.prompt),
+        frames: urls(input.first_frame_url || urls(input.reference_image_urls)[0]),
+        aspectRatio: str(input.aspect_ratio),
+        resolution: str(input.resolution),
+        duration: input.duration,
+      });
+
+    default:
+      throw new Error(`Modelo sem equivalente na PiAPI: ${kieModel}`);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Tarefas                                                             */
+/* ------------------------------------------------------------------ */
+
+/** Endpoint do webhook PiAPI: reaproveita a URL do callback Kie (token na query). */
+function webhookConfig(callBackUrl?: string) {
+  if (!callBackUrl) return undefined;
+  return { endpoint: callBackUrl, secret: "" };
+}
+
+export async function createPiapiTask(opts: {
+  kieModel: string;
+  input: Record<string, unknown>;
+  callBackUrl?: string;
+}): Promise<{ taskId: string }> {
+  const body = kieToPiapiTask(opts.kieModel, opts.input);
+  const webhook = webhookConfig(opts.callBackUrl);
+  body.config = { service_mode: "public", ...(webhook ? { webhook_config: webhook } : {}) };
+
+  const data = await piapiFetch<PiapiTaskData>("/api/v1/task", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  if (!data?.task_id) throw new Error("PiAPI não devolveu task_id.");
+  return { taskId: `${PIAPI_TASK_PREFIX}${data.task_id}` };
+}
+
+export type PiapiTaskState = "waiting" | "queuing" | "generating" | "success" | "fail";
+
+export function piapiState(status: string | undefined): PiapiTaskState {
+  switch ((status ?? "").toLowerCase()) {
+    case "completed":
+      return "success";
+    case "failed":
+      return "fail";
+    case "processing":
+      return "generating";
+    case "pending":
+    case "staged":
+      return "queuing";
+    default:
+      return "waiting";
+  }
+}
+
+/** Extrai as URLs de resultado de qualquer formato de output PiAPI. */
+export function piapiResultUrls(output: Record<string, unknown> | null | undefined): string[] {
+  if (!output) return [];
+  const found = [
+    ...urls(output.image_urls),
+    ...urls(output.image_url),
+    ...urls(output.video),
+    ...urls(output.video_url),
+    ...urls(output.video_urls),
+  ];
+  return [...new Set(found.filter((u) => /^https?:\/\//.test(u)))];
+}
+
+export async function getPiapiTaskInfo(taskId: string) {
+  const rawId = taskId.startsWith(PIAPI_TASK_PREFIX)
+    ? taskId.slice(PIAPI_TASK_PREFIX.length)
+    : taskId;
+  const data = await piapiFetch<PiapiTaskData>(`/api/v1/task/${encodeURIComponent(rawId)}`);
+  let state = piapiState(data.status);
+  const resultUrls = piapiResultUrls(data.output);
+  let failMsg = data.error?.message || data.error?.raw_message || "";
+  if (state === "success" && !resultUrls.length) {
+    state = "fail";
+    failMsg = failMsg || "PiAPI concluiu a tarefa sem URL de resultado.";
+  }
+  return {
+    taskId,
+    model: [data.model, data.task_type].filter(Boolean).join("/"),
+    state,
+    resultUrls,
+    failMsg,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Saldo                                                               */
+/* ------------------------------------------------------------------ */
+
+function findUsd(obj: unknown, depth = 0): number | null {
+  if (!obj || typeof obj !== "object" || depth > 3) return null;
+  const rec = obj as Record<string, unknown>;
+  for (const key of ["equivalent_in_usd", "balance_usd", "usd", "balance"]) {
+    const v = rec[key];
+    const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
+    if (Number.isFinite(n)) return n;
+  }
+  for (const v of Object.values(rec)) {
+    const n = findUsd(v, depth + 1);
+    if (n != null) return n;
+  }
+  return null;
+}
+
+/** Saldo PiAPI convertido para a unidade "créditos Kie" usada no painel. */
+export async function getPiapiAccountCredits(): Promise<number> {
+  const data = await piapiFetch<unknown>("/account/info");
+  const usd = findUsd(data);
+  if (usd == null) throw new Error("Não foi possível ler o saldo da PiAPI (/account/info).");
+  return Math.floor((usd / USD_PER_KIE_CREDIT) * 100) / 100;
+}

@@ -1,8 +1,10 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { syncBlockByTaskId } from "@/lib/kie/sync-block";
+import { PIAPI_TASK_PREFIX } from "@/lib/piapi/client";
 
 /**
  * Webhook Kie AI — público, protegido por token query.
+ * Também recebe o webhook da PiAPI ({ timestamp, data: { task_id } }).
  * Configure KIE_CALLBACK_SECRET (ou TRAFFIC_INTERNAL_SECRET).
  */
 export async function POST(request: NextRequest) {
@@ -18,10 +20,13 @@ export async function POST(request: NextRequest) {
 
   try {
     const body = (await request.json()) as {
-      data?: { taskId?: string };
+      data?: { taskId?: string; task_id?: string };
       taskId?: string;
     };
-    const taskId = body.data?.taskId || body.taskId;
+    const taskId =
+      body.data?.taskId ||
+      body.taskId ||
+      (body.data?.task_id ? `${PIAPI_TASK_PREFIX}${body.data.task_id}` : "");
     if (!taskId) {
       return NextResponse.json({ error: "taskId missing" }, { status: 400 });
     }

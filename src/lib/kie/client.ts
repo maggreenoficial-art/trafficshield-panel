@@ -5,6 +5,13 @@
  */
 
 import { artLayerResolution, isArtLayerPrompt, promptWithoutArtLayerMark } from "@/lib/news/feed-title";
+import {
+  createPiapiTask,
+  getPiapiAccountCredits,
+  getPiapiTaskInfo,
+  isPiapiTaskId,
+  storyboardProvider,
+} from "@/lib/piapi/client";
 
 const KIE_BASE = "https://api.kie.ai";
 
@@ -76,6 +83,7 @@ async function kieFetch<T>(
 
 /** Saldo de créditos da conta Kie (API key). Pode ser decimal. */
 export async function getKieAccountCredits(): Promise<number> {
+  if (storyboardProvider() === "piapi") return getPiapiAccountCredits();
   const data = await kieFetch<number>("/api/v1/chat/credit");
   return typeof data === "number" ? data : Number(data) || 0;
 }
@@ -83,6 +91,13 @@ export async function getKieAccountCredits(): Promise<number> {
 export async function createKieTask(
   body: KieCreateTaskBody
 ): Promise<KieCreateTaskResult> {
+  if (storyboardProvider() === "piapi") {
+    return createPiapiTask({
+      kieModel: body.model,
+      input: body.input,
+      callBackUrl: body.callBackUrl,
+    });
+  }
   const data = await kieFetch<{ taskId: string }>("/api/v1/jobs/createTask", {
     method: "POST",
     body: JSON.stringify(body),
@@ -91,6 +106,7 @@ export async function createKieTask(
 }
 
 export async function getKieTaskInfo(taskId: string): Promise<KieTaskInfo> {
+  if (isPiapiTaskId(taskId)) return getPiapiTaskInfo(taskId);
   const data = await kieFetch<{
     taskId: string;
     model: string;
