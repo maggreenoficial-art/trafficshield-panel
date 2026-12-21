@@ -53,13 +53,12 @@ export function isPiapiConfigured(): boolean {
 }
 
 /**
- * Provedor do storyboard. STORYBOARD_PROVIDER=kie|piapi força um dos dois;
- * sem a variável, usa PiAPI quando PIAPI_API_KEY existir.
+ * Provedor do storyboard: Kie por padrão. A PiAPI fica de reserva e só é
+ * usada com STORYBOARD_PROVIDER=piapi (e PIAPI_API_KEY configurada).
  */
 export function storyboardProvider(): "kie" | "piapi" {
   const forced = process.env.STORYBOARD_PROVIDER?.trim().toLowerCase();
-  if (forced === "kie" || forced === "piapi") return forced;
-  return isPiapiConfigured() ? "piapi" : "kie";
+  return forced === "piapi" && isPiapiConfigured() ? "piapi" : "kie";
 }
 
 export function isPiapiTaskId(taskId: string): boolean {
